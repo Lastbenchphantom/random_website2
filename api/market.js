@@ -9,7 +9,7 @@ async function otc(path) {
   const response = await fetch(BASE + path, {
     headers: { Authorization: "Bearer " + key, Accept: "application/json", "User-Agent": "QX-Pulse/1.0" },
     cache: "no-store",
-    signal: AbortSignal.timeout(12_000)
+    signal: AbortSignal.timeout(8_000)
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
