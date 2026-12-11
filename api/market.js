@@ -1,25 +1,194 @@
-const BASE='https://otcfeed.com';
-async function feed(path){const h={};if(process.env.OTCFEED_API_KEY)h.Authorization='Bearer '+process.env.OTCFEED_API_KEY;const r=await fetch(BASE+path,{headers:h,cache:'no-store',signal:AbortSignal.timeout(15000)});let j;try{j=await r.json()}catch{throw Error('OTC feed returned a non-JSON response ('+r.status+')')}if(!r.ok||j.ok===false)throw Error(j.error||'OTC feed HTTP '+r.status);return j}
-const ema=(a,p)=>{if(a.length<p)return null;let k=2/(p+1),v=a.slice(0,p).reduce((x,y)=>x+y,0)/p;for(let i=p;i<a.length;i++)v=a[i]*k+v*(1-k);return v};
-function rsi(a){if(a.length<15)return null;let g=0,l=0;for(let i=1;i<=14;i++){let d=a[i]-a[i-1];if(d>0)g+=d;else l-=d}g/=14;l/=14;for(let i=15;i<a.length;i++){let d=a[i]-a[i-1];g=(g*13+Math.max(0,d))/14;l=(l*13+Math.max(0,-d))/14}return l?100-100/(1+g/l):100}
-function rows(j){let a=Array.isArray(j.candles)?j.candles:Array.isArray(j.data?.candles)?j.data.candles:Array.isArray(j.data)?j.data:[];return a.map(x=>{let t=Number(x.time??x.timestamp??x.t);if(t>1e12)t=Math.floor(t/1000);return {time:t,open:Number(x.open??x.o),high:Number(x.high??x.h),low:Number(x.low??x.l),close:Number(x.close??x.c),complete:x.complete===true||x.complete==='true'||x.complete===1}}).filter(x=>Number.isFinite(x.time)&&[x.open,x.high,x.low,x.close].every(Number.isFinite)).sort((a,b)=>a.time-b.time)}
-async function getOneMinute(sym){let j=await feed('/v1/candles?symbol='+encodeURIComponent(sym)+'&tf=1m&limit=5000');let a=rows(j);if(!a.length)throw Error('The provider returned no valid OHLC candles');return {raw:j,a}}
-function aggregate5(a,now){let groups=new Map();for(let x of a){let k=Math.floor(x.time/300)*300;if(!groups.has(k))groups.set(k,[]);groups.get(k).push(x)}let out=[];for(let [t,g] of groups){g.sort((a,b)=>a.time-b.time);if(t+300>Math.floor(now/300)*300)continue;if(g.length!==5||g.some((x,i)=>x.time!==t+i*60))continue;out.push({time:t,open:g[0].open,high:Math.max(...g.map(x=>x.high)),low:Math.min(...g.map(x=>x.low)),close:g[4].close,complete:true})}return out.sort((a,b)=>a.time-b.time)}
-function build(sym,one){let now=Math.floor(Date.now()/1000),bucket=Math.floor(now/60)*60,raw=one.a;
-const done=raw.filter(x=>x.complete&&x.time+60<=bucket);
-const inferred=raw.filter(x=>x.time+60<=bucket);
-const c=done.length>=55?done:inferred;
-const h=aggregate5(c,now);
-const fail=(reason)=>({symbol:sym,side:'NO TRADE',score:0,entryAt:null,reason,details:[reason,'Received '+raw.length+' valid candles; '+done.length+' explicitly completed; '+h.length+' complete 5-minute aggregates.'],chart:c.slice(-40),evidence:{trend:'Not confirmed',momentum:'Not confirmed',data:'Not confirmed'}});
-if(c.length<55||h.length<50)return fail('Not enough usable candle history yet (M1 '+c.length+'/55, M5 '+h.length+'/50). Try again after more candles arrive.');
-let last=c.at(-1);if(bucket-last.time>180)return fail('Latest completed candle is stale ('+(bucket-last.time)+' seconds old).');
-let a=c.map(x=>x.close),e9=ema(a,9),e21=ema(a,21),e50=ema(a,50),rv=rsi(a),ha=h.map(x=>x.close),h20=ema(ha,20),h50=ema(ha,50),hl=ha.at(-1),trend=h20>h50&&hl>h20?'CALL':h20<h50&&hl<h20?'PUT':'FLAT',mfast=ema(a,12),mslow=ema(a,26),mline=mfast-mslow,prev=ema(a.slice(0,-1),12)-ema(a.slice(0,-1),26),msig=mline>0&&mline>prev?'CALL':mline<0&&mline<prev?'PUT':'FLAT';
-let tr=c.slice(-15).reduce((s,x)=>s+x.high-x.low,0)/15;
-let tests=[['M5 trend',trend,trend!=='FLAT'],['EMA 9/21',e9>e21?'CALL':e9<e21?'PUT':'FLAT',e9!==e21],['EMA 50',last.close>e50?'CALL':last.close<e50?'PUT':'FLAT',last.close!==e50],['RSI 14',rv>52&&rv<68?'CALL':rv<48&&rv>32?'PUT':'FLAT',(rv>52&&rv<68)||(rv<48&&rv>32)],['MACD',msig,msig!=='FLAT'],['Candle body',last.close>last.open?'CALL':last.close<last.open?'PUT':'FLAT',Math.abs(last.close-last.open)>tr*.15],['ATR range','BOTH',tr>0]];
-let up=tests.filter(t=>t[2]&&t[1]==='CALL').length,dn=tests.filter(t=>t[2]&&t[1]==='PUT').length,score=Math.max(up,dn),side=up>=4&&up>dn?'CALL':dn>=4&&dn>up?'PUT':'NO TRADE',entryAt=bucket+60;
-// If the next candle is about to open (less than 8 seconds away), target the following full candle instead of suppressing the signal.
-if(entryAt-now<8)entryAt+=60;
-let reason=side==='NO TRADE'?'Fewer than four directional confirmations or no clear majority':'At least four directional confirmations; M5 trend is a weighted confirmation, not a hard veto';
-return {symbol:sym,side,score,entryAt,reason,setup:side==='CALL'?'BULLISH TREND CONTINUATION':side==='PUT'?'BEARISH TREND CONTINUATION':'NO CONFIRMED EDGE',details:tests.map(t=>t[0]+': '+(t[2]?'confirmed':'not confirmed')+' ('+t[1]+')'),evidence:{trend:trend==='FLAT'?'Not confirmed':'✓ Confirmed',momentum:score>=5?'✓ Confirmed':'Not confirmed',data:'✓ Fresh'},chart:c.slice(-40),candleCounts:{m1:c.length,m5:h.length}}}
-async function symbolList(){let j=await feed('/v1/symbols'),a=Array.isArray(j.symbols)?j.symbols:Array.isArray(j.data?.symbols)?j.data.symbols:[];return a.filter(x=>String(x.broker||'').toLowerCase()==='quotex'&&/_otc$/i.test(x.symbol||'' )).map(x=>({symbol:x.symbol,payout:Number(x.payout?.value??x.payout??x.rate??0),active:x.active!==false&&x.live!==false}))}
-export default async function handler(req,res){res.setHeader('Cache-Control','no-store');try{let action=req.query.action;if(action==='symbols')return res.status(200).json({ok:true,symbols:await symbolList()});let sym=String(req.query.symbol||'');if(action==='signal'){if(!/^[A-Z0-9]+_otc$/i.test(sym))return res.status(400).json({ok:false,error:'Invalid OTC symbol'});let one=await getOneMinute(sym);return res.status(200).json({ok:true,signal:build(sym,one)})}if(action==='scan'){let a=await symbolList();a.sort((x,y)=>y.payout-x.payout);let picked=a.filter(x=>x.active).slice(0,5);let signals=await Promise.all(picked.map(async x=>{try{return build(x.symbol,await getOneMinute(x.symbol))}catch(e){return {symbol:x.symbol,side:'NO TRADE',score:0,entryAt:null,reason:e.message,details:[e.message],chart:[]}}}));return res.status(200).json({ok:true,signals,at:Math.floor(Date.now()/1000)})}return res.status(400).json({ok:false,error:'Unknown action'})}catch(e){return res.status(502).json({ok:false,error:e.message})}}
+const BASE = "https://otcharts.com";
+const VENUE = "quotex";
+const cache = new Map();
+const TTL = 12_000;
+
+async function otc(path) {
+  const key = process.env.OTCHARTS_API_KEY;
+  if (!key) throw new Error("OTCHARTS_API_KEY is not configured in Vercel environment variables.");
+  const response = await fetch(BASE + path, {
+    headers: { Authorization: "Bearer " + key, Accept: "application/json", "User-Agent": "QX-Pulse/1.0" },
+    cache: "no-store",
+    signal: AbortSignal.timeout(12_000)
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const message = body.error || body.message || ("OTCharts returned HTTP " + response.status);
+    throw new Error(message);
+  }
+  return body;
+}
+async function cached(key, load, ttl = TTL) {
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < ttl) return hit.value;
+  const value = await load();
+  cache.set(key, { at: Date.now(), value });
+  return value;
+}
+const ema = (values, period) => {
+  if (values.length < period) return null;
+  const k = 2 / (period + 1);
+  let value = values.slice(0, period).reduce((a, b) => a + b, 0) / period;
+  for (let i = period; i < values.length; i++) value = values[i] * k + value * (1 - k);
+  return value;
+};
+function rsi(values, period = 14) {
+  if (values.length <= period) return null;
+  let gains = 0, losses = 0;
+  for (let i = 1; i <= period; i++) {
+    const change = values[i] - values[i - 1];
+    if (change > 0) gains += change; else losses -= change;
+  }
+  let avgGain = gains / period, avgLoss = losses / period;
+  for (let i = period + 1; i < values.length; i++) {
+    const change = values[i] - values[i - 1];
+    avgGain = (avgGain * (period - 1) + Math.max(change, 0)) / period;
+    avgLoss = (avgLoss * (period - 1) + Math.max(-change, 0)) / period;
+  }
+  return avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+}
+function parseCandles(payload) {
+  const source = Array.isArray(payload.candles) ? payload.candles : [];
+  return source.map(c => ({
+    time: Number(c.time),
+    open: Number(c.open), high: Number(c.high), low: Number(c.low), close: Number(c.close)
+  })).filter(c => Number.isFinite(c.time) && [c.open,c.high,c.low,c.close].every(Number.isFinite))
+    .sort((a,b) => a.time - b.time);
+}
+function toFiveMinute(oneMinute) {
+  const groups = new Map();
+  for (const candle of oneMinute) {
+    const start = Math.floor(candle.time / 300) * 300;
+    if (!groups.has(start)) groups.set(start, []);
+    groups.get(start).push(candle);
+  }
+  return [...groups.entries()].map(([time, bars]) => {
+    bars.sort((a,b) => a.time - b.time);
+    if (bars.length !== 5 || bars.some((bar, i) => bar.time !== time + i * 60)) return null;
+    return { time, open: bars[0].open, high: Math.max(...bars.map(x=>x.high)), low: Math.min(...bars.map(x=>x.low)), close: bars[4].close };
+  }).filter(Boolean).sort((a,b)=>a.time-b.time);
+}
+function macdDirection(values) {
+  if (values.length < 40) return "FLAT";
+  const fast = [], slow = [];
+  for (let i = 0; i < values.length; i++) {
+    fast.push(ema(values.slice(0, i + 1), 12));
+    slow.push(ema(values.slice(0, i + 1), 26));
+  }
+  const line = fast.map((v, i) => v == null || slow[i] == null ? null : v - slow[i]).filter(v => v != null);
+  const signal = ema(line, 9);
+  const current = line.at(-1);
+  return current > signal && current > 0 ? "CALL" : current < signal && current < 0 ? "PUT" : "FLAT";
+}
+function noTrade(symbol, reason, candles = []) {
+  return {
+    symbol, side: "WAIT", score: 0, entryAt: null, reason,
+    setup: "NO CONFIRMED EDGE",
+    details: [reason],
+    evidence: { trend: "Unconfirmed", momentum: "Unconfirmed", data: candles.length ? "Insufficient" : "Unavailable" },
+    chart: candles.slice(-50)
+  };
+}
+function analyse(symbol, candles, meta = {}) {
+  const now = Math.floor(Date.now() / 1000);
+  const currentMinute = Math.floor(now / 60) * 60;
+  const closed = candles.filter(c => c.time < currentMinute);
+  const m5 = toFiveMinute(closed);
+  if (closed.length < 55 || m5.length < 50) {
+    return noTrade(symbol, "Not enough complete history (M1 " + closed.length + "/55; M5 " + m5.length + "/50).");
+  }
+  const last = closed.at(-1);
+  if (currentMinute - last.time > 180) return noTrade(symbol, "The latest completed candle is stale; no signal issued.", closed);
+  const closes = closed.map(c=>c.close), five = m5.map(c=>c.close);
+  const e9 = ema(closes,9), e21 = ema(closes,21), e50 = ema(closes,50);
+  const h20 = ema(five,20), h50 = ema(five,50), strength = rsi(closes);
+  const trend = h20 > h50 && five.at(-1) > h20 ? "CALL" : h20 < h50 && five.at(-1) < h20 ? "PUT" : "FLAT";
+  const ranges = closed.slice(-15).map(c=>c.high-c.low);
+  const avgRange = ranges.reduce((a,b)=>a+b,0)/ranges.length;
+  const recentHigh = Math.max(...closed.slice(-11,-1).map(c=>c.high));
+  const recentLow = Math.min(...closed.slice(-11,-1).map(c=>c.low));
+  const tests = [
+    ["M5 trend", trend],
+    ["EMA 9 / 21", e9 > e21 ? "CALL" : e9 < e21 ? "PUT" : "FLAT"],
+    ["EMA 50", last.close > e50 ? "CALL" : last.close < e50 ? "PUT" : "FLAT"],
+    ["RSI 14", strength >= 52 && strength <= 68 ? "CALL" : strength <= 48 && strength >= 32 ? "PUT" : "FLAT"],
+    ["MACD", macdDirection(closes)],
+    ["Candle body", Math.abs(last.close-last.open) > avgRange*0.15 ? (last.close>last.open?"CALL":"PUT") : "FLAT"],
+    ["10-candle breakout", last.close > recentHigh ? "CALL" : last.close < recentLow ? "PUT" : "FLAT"]
+  ];
+  const up = tests.filter(([,v])=>v==="CALL").length;
+  const down = tests.filter(([,v])=>v==="PUT").length;
+  const side = up >= 4 && up > down ? "CALL" : down >= 4 && down > up ? "PUT" : "WAIT";
+  const entryAt = side === "WAIT" ? null : currentMinute + 60;
+  const score = Math.max(up, down);
+  const details = tests.map(([name, value])=>name+": "+value);
+  details.push("Confirmation score is a rule count, not a win probability.");
+  if (meta.gaps?.missingBars > 0) details.push("Provider reported "+meta.gaps.missingBars+" missing bars in the requested history.");
+  return {
+    symbol, side, score, entryAt,
+    reason: side === "WAIT" ? "Fewer than four aligned confirmations; stand aside." : score + " of 7 rules align. Confirm the next candle on Quotex before acting.",
+    setup: side === "CALL" ? "BULLISH MOMENTUM SETUP" : side === "PUT" ? "BEARISH MOMENTUM SETUP" : "NO CONFIRMED EDGE",
+    details,
+    evidence: { trend: trend === "FLAT" ? "Not confirmed" : trend+" confirmed", momentum: score >= 5 ? "Strong alignment" : "Partial alignment", data: meta.gaps?.missingBars ? "Gaps reported" : "History received" },
+    indicators: { rsi: Number(strength.toFixed(2)), ema9: e9, ema21: e21, ema50: e50 },
+    chart: closed.slice(-50),
+    candleCounts: { m1: closed.length, m5: m5.length },
+    dataTime: last.time
+  };
+}
+async function symbols() {
+  return cached("symbols", async () => {
+    const payload = await otc("/v1/symbols?venue=" + VENUE);
+    const list = Array.isArray(payload.symbols) ? payload.symbols : [];
+    return list.filter(x => /_otc$/i.test(String(x.symbol || ""))).map(x => ({
+      symbol: String(x.symbol), name: String(x.name || x.symbol),
+      payout: Number.isFinite(Number(x.payout)) ? Number(x.payout) : null,
+      active: x.open === true
+    }));
+  }, 300_000);
+}
+async function getCandles(symbol) {
+  if (!/^[A-Z0-9#]+_otc$/i.test(symbol)) throw new Error("Invalid Quotex OTC symbol.");
+  return cached("candles:" + symbol, async () => {
+    const qs = new URLSearchParams({ venue: VENUE, symbol, tf: "60", limit: "360" });
+    const payload = await otc("/v1/candles?" + qs.toString());
+    return { candles: parseCandles(payload), gaps: payload.gaps || { missingBars: 0, runs: 0 } };
+  }, 10_000);
+}
+async function usage() {
+  const [u, venues] = await Promise.all([otc("/v1/usage"), otc("/v1/venues")]);
+  return { usage: u, venue: (venues.venues || []).find(v => v.id === VENUE) || null };
+}
+export default async function handler(req, res) {
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  try {
+    const action = String(req.query.action || "");
+    if (action === "symbols") return res.status(200).json({ ok: true, provider: "OTCharts", venue: VENUE, symbols: await symbols() });
+    if (action === "usage") return res.status(200).json({ ok: true, provider: "OTCharts", ...(await usage()) });
+    if (action === "signal") {
+      const symbol = String(req.query.symbol || "");
+      const info = (await symbols()).find(x=>x.symbol===symbol);
+      if (!info) return res.status(404).json({ ok:false, error:"Symbol is not available in the Quotex OTC catalogue for this API key." });
+      if (!info.active) return res.status(200).json({ ok:true, signal:noTrade(symbol,"This instrument is currently marked closed by the provider.") });
+      const result = await getCandles(symbol);
+      if (!result.candles.length) return res.status(502).json({ ok:false, error:"OTCharts returned no candle history for this instrument." });
+      return res.status(200).json({ ok:true, provider:"OTCharts", signal:analyse(symbol,result.candles,result) });
+    }
+    if (action === "scan") {
+      const list = (await symbols()).filter(x=>x.active).slice(0,5);
+      const signals = await Promise.all(list.map(async item => {
+        try {
+          const result = await getCandles(item.symbol);
+          return analyse(item.symbol,result.candles,result);
+        } catch (error) {
+          return noTrade(item.symbol,error.message);
+        }
+      }));
+      return res.status(200).json({ ok:true, provider:"OTCharts", signals, at:Math.floor(Date.now()/1000) });
+    }
+    return res.status(400).json({ ok:false, error:"Unknown action. Use symbols, usage, signal or scan." });
+  } catch (error) {
+    return res.status(502).json({ ok:false, error:error.message || "Market data request failed." });
+  }
+}
